@@ -1,0 +1,53 @@
+name: dimini_app
+description: "Dimini：本地文件压缩与格式转换，全部在手机上完成"
+publish_to: 'none'
+version: 0.1.0+1
+
+repository: https://github.com/lyz666-hub/dimini
+issue_tracker: https://github.com/lyz666-hub/dimini/issues
+
+environment:
+  sdk: ^3.14.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  material_ui: ^1.1.0
+  flutter_svg: ^2.0.14
+  file_picker: ^13.4.1
+  flutter_image_compress: ^2.5.1
+  share_plus: ^13.3.1
+  path_provider: ^2.1.6
+  ffmpeg_kit_flutter_new_min_gpl: ^3.0.0
+  path: ^1.9.1
+  archive: ^4.7.1
+  media_store_plus: ^0.1.3
+  pdf_manipulator: ^6.0.4
+  pzip: ^1.0.1
+  google_mlkit_text_recognition: ^1.0.3
+  video_player: ^2.14.1
+  audioplayers: ^6.8.1
+  receive_sharing_intent: ^1.9.0
+  permission_handler: ^13.0.2
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  flutter_launcher_icons: ^0.14.4
+
+flutter_launcher_icons:
+  android: true
+  ios: false
+  image_path: "assets/icon.png"
+  adaptive_icon_background: "#FFFFFF"
+  adaptive_icon_foreground: "assets/icon.png"
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/icons/
+  fonts:
+    - family: MaShanZheng
+      fonts:
+        - asset: assets/fonts/MaShanZheng-Regular.ttf

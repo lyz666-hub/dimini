@@ -1,0 +1,5 @@
+<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="24.000000" height="24.000000" fill="none">
+	<rect id="ChartPieOutline" width="24.000000" height="24.000000" x="0.000000" y="0.000000" fill="rgb(255,255,255)" fill-opacity="0" />
+	<path id="Vector" d="M6.39244 4.95923C5.06652 6.01514 4.06569 7.42399 3.50514 9.02361C2.9446 10.6232 2.84711 12.3486 3.22391 14.0012C3.60071 15.6538 4.43647 17.1664 5.63502 18.365C6.83357 19.5635 8.34618 20.3993 9.99877 20.7761C11.6514 21.1529 13.3768 21.0554 14.9764 20.4949C16.576 19.9343 17.9849 18.9335 19.0408 17.6076C20.0967 16.2816 20.7567 14.6845 20.945 13L11 13L11 3.05499C9.31549 3.24325 7.71836 3.90331 6.39244 4.95923Z" fill-rule="nonzero" stroke="rgb(130,130,130)" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.000000" />
+	<path id="Vector" d="M15 9.00002L15 3.51202C16.2654 3.96095 17.4147 4.68656 18.3641 5.63596C19.3135 6.58537 20.0391 7.73464 20.488 9.00002L15 9.00002Z" fill-rule="nonzero" stroke="rgb(130,130,130)" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.000000" />
+</svg>
