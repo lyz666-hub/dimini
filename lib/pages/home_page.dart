@@ -37,6 +37,13 @@ class _HomePageState extends State<HomePage> {
 
   Timer? _autoScroll;
   int _autoScrollDir = 0;
+  double _autoScrollSpeed = 14;
+
+  /// 拖动是否还在进行：定时器靠它兜底，避免 onDragEnd 没收到时页面一直往一个方向滑。
+  bool _dragging = false;
+
+  /// 最后一次收到拖动更新的时间：手指停下/抬起 250ms 后自动停掉滚屏。
+  DateTime _lastDragUpdate = DateTime.fromMillisecondsSinceEpoch(0);
 
   @override
   void dispose() {
@@ -46,28 +53,62 @@ class _HomePageState extends State<HomePage> {
     super.dispose();
   }
 
+  void _onDragStart() {
+    _dragging = true;
+    _lastDragUpdate = DateTime.now();
+  }
+
   /// 拖到屏幕上下边缘时自动滚动页面（手指不动，页面自己走）。
+  ///
+  /// 上下各留 22% 屏高作为"热区"，越靠近边缘滚得越快：
+  /// 换了字体大小之后页面变长，只在最后 180px 才滚动会让人以为"拖不动"。
   void _onDragUpdate(Offset global) {
     _dragPos.value = global;
+    _lastDragUpdate = DateTime.now();
     final h = MediaQuery.of(context).size.height;
-    // 上边缘 140 内向上滚、下边缘 180 内向下滚（底部还要露出"解压"模块）
-    final dir = global.dy > h - 180 ? 1 : (global.dy < 140 ? -1 : 0);
-    if (dir == _autoScrollDir) return;
+    final zone = h * 0.22;
+    int dir = 0;
+    double speed = 0;
+    if (global.dy < zone) {
+      dir = -1;
+      speed = 6 + 18 * ((zone - global.dy) / zone);
+    } else if (global.dy > h - zone) {
+      dir = 1;
+      speed = 6 + 18 * ((global.dy - (h - zone)) / zone);
+    }
+    if (dir == 0) {
+      if (_autoScrollDir != 0) {
+        _autoScrollDir = 0;
+        _autoScroll?.cancel();
+        _autoScroll = null;
+      }
+      return;
+    }
     _autoScrollDir = dir;
-    _autoScroll?.cancel();
-    if (dir == 0) return;
-    _autoScroll = Timer.periodic(const Duration(milliseconds: 16), (_) {
+    _autoScrollSpeed = speed.clamp(6, 24);
+    _autoScroll ??= Timer.periodic(const Duration(milliseconds: 16), (_) {
+      // 拖动已结束（或收不到 onDragEnd 的异常情况）就立刻停，否则页面会被定时器
+      // 一直推到一个方向，看起来像"卡住划不动"。
+      final stale = DateTime.now().difference(_lastDragUpdate).inMilliseconds > 250;
+      if (!_dragging || stale || _dragPos.value == null || _autoScrollDir == 0) {
+        _autoScroll?.cancel();
+        _autoScroll = null;
+        _autoScrollDir = 0;
+        return;
+      }
       if (!_scroll.hasClients) return;
       final pos = _scroll.position;
-      final next = (pos.pixels + dir * 14).clamp(pos.minScrollExtent, pos.maxScrollExtent);
-      if (next == pos.pixels) return;
-      _scroll.jumpTo(next);
+      final next = (pos.pixels + _autoScrollDir * _autoScrollSpeed)
+          .clamp(pos.minScrollExtent, pos.maxScrollExtent);
+      if (next != pos.pixels) _scroll.jumpTo(next);
     });
   }
 
   void _onDragEnd() {
+    _dragging = false;
     _autoScrollDir = 0;
     _autoScroll?.cancel();
+    _autoScroll = null;
     _dragPos.value = null;
   }
 
@@ -123,6 +164,7 @@ class _HomePageState extends State<HomePage> {
                                       file: f,
                                       onRemove: () => st.removeFile(f),
                                       onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => FileViewerPage(path: f.path))),
+                                      onDragStart: _onDragStart,
                                       onDragUpdate: _onDragUpdate,
                                       onDragEnd: _onDragEnd,
                                     ),

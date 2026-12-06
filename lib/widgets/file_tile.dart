@@ -69,6 +69,9 @@ class FileTile extends StatelessWidget {
     // 用 LongPress 而不是普通 Draggable，避免和"点一下预览"、列表滚动冲突。
     return LongPressDraggable<String>(
       data: file.path,
+      // 让拖拽"小胶囊"跟着手指尖走：默认是按子组件左上角对齐，
+      // 手指在卡片右下角拖时会看起来"甩不上去"，改成指针锚点更跟手。
+      dragAnchorStrategy: pointerDragAnchorStrategy,
       onDragStarted: onDragStart,
       onDragEnd: (_) => onDragEnd?.call(),
       onDraggableCanceled: (_, _) => onDragEnd?.call(),
