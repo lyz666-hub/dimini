@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import '../app/theme.dart';
 import '../models/compress_record.dart';
@@ -100,7 +101,7 @@ class _SettingsPageState extends State<SettingsPage> {
             _group(context, '关于', [
               _tile('关于我们', onTap: _showAboutUs),
               _tile('隐私说明', onTap: _showPrivacy),
-              _tile('版本', trailing: '0.1.0', onTap: _showVersion),
+              _tile('版本', trailing: '1.0.0', onTap: _showVersion),
             ]),
           ],
         ),
@@ -177,6 +178,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
   Future<void> _clearCache() async {
     await _loadCache();
+    if (!mounted) return;
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -207,13 +209,58 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
+  static const _feedbackEmail = '2529921195@qq.com';
+
+  /// 复制反馈邮箱：点了就把邮箱写进剪贴板，并弹一条 0.75 秒的"复制成功"。
+  Future<void> _copyEmail(BuildContext context) async {
+    await Clipboard.setData(const ClipboardData(text: _feedbackEmail));
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('复制成功'),
+        duration: Duration(milliseconds: 750),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
+  }
+
   Future<void> _showAboutUs() async {
+    final fg = Theme.of(context).textTheme.bodyLarge!.color ?? Colors.black87;
+    final brand = Theme.of(context).brightness == Brightness.dark
+        ? const Color(0xFF4CC38A)
+        : const Color(0xFF067945);
     await showDialog<void>(
       context: context,
-      builder: (context) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         title: const Text('关于我们'),
-        content: const Text('一位默默无闻的中北大学学生罢了', style: TextStyle(fontSize: 15)),
-        actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('知道了'))],
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('一位默默无闻的中北大学学生罢了', style: TextStyle(fontSize: 15)),
+            const SizedBox(height: 14),
+            Text('如有反馈，请发送意见到我邮箱',
+                style: TextStyle(fontSize: 13, color: fg.withValues(alpha: 0.7))),
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                Expanded(
+                  child: SelectableText(
+                    _feedbackEmail,
+                    style: TextStyle(fontSize: 14, color: brand, fontWeight: FontWeight.w600),
+                  ),
+                ),
+                TextButton.icon(
+                  onPressed: () => _copyEmail(dialogContext),
+                  icon: const Icon(Icons.copy_rounded, size: 16),
+                  label: const Text('复制', style: TextStyle(fontSize: 13)),
+                  style: TextButton.styleFrom(foregroundColor: brand, visualDensity: VisualDensity.compact),
+                ),
+              ],
+            ),
+          ],
+        ),
+        actions: [TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('知道了'))],
       ),
     );
   }
@@ -223,7 +270,7 @@ class _SettingsPageState extends State<SettingsPage> {
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Dimini'),
-        content: const Text('版本 0.1.0\n本地文件压缩工具'),
+        content: const Text('版本 1.0.0\n本地文件压缩工具'),
         actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('知道了'))],
       ),
     );

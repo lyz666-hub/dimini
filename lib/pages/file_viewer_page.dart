@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:audioplayers/audioplayers.dart';
@@ -9,6 +10,8 @@ import 'package:pdf_manipulator/io.dart';
 import 'package:pdf_manipulator/pdf_manipulator.dart';
 import 'package:video_player/video_player.dart';
 import '../services/compress_service.dart';
+import '../services/office_pdf.dart';
+import '../services/pdf_page_sizes.dart';
 
 /// 软件内预览：图片 / 视频 / 音频 / PDF 直接看，docx / pptx / xlsx 先转 PDF 再看，文本直接显示
 class FileViewerPage extends StatefulWidget {
@@ -28,6 +31,21 @@ class _FileViewerPageState extends State<FileViewerPage> {
   String? _pdfPath;
   int _pages = 0;
   String? _error;
+
+  /// PDF 页渲染缓存：每个页码只渲染一次，滚动时复用同一份 Future。
+  ///
+  /// 之前直接在 itemBuilder 里 `FutureBuilder(future: _renderPage(i))`，
+  /// 每次重建都会新起一个渲染任务、占位高度又和真实图片高度不同，
+  /// ListView 在滚动中反复改变 extent，就会出现“滑到底又自动跳回尾部”。
+  final Map<int, Future<Uint8List>> _pageFutures = {};
+  final Map<int, Uint8List> _pageBytes = {};
+
+  /// 每页的宽高比（width / height），拿不到时用 A4 兜底。
+  ///
+  /// 预览必须按真实比例占位：之前用固定的 SizedBox(height: 240) 占位，
+  /// 图片加载后高度变成真实页高，ListView 的 extent 在滚动中反复变化，
+  /// 滑到最底就会自动跳到末尾，最后几行看不全。
+  List<double> _ratios = const [];
 
   String get _ext => CompressService.extOf(widget.path);
 
@@ -51,31 +69,28 @@ class _FileViewerPageState extends State<FileViewerPage> {
         await _audio!.setSource(DeviceFileSource(widget.path));
       } else if (ext == 'pdf') {
         _pdfPath = widget.path;
-        final pdf = Pdf();
-        try {
-          _pages = (await pdf.info(PdfInput(await FileSource.open(File(widget.path))))).pageCount;
-        } finally {
-          pdf.dispose();
-        }
+        _ratios = await PdfPageSizes.ratios(widget.path);
       } else if (const ['docx', 'pptx', 'xlsx'].contains(ext)) {
-        final bytes = await File(widget.path).readAsBytes();
-        final pdf = Pdf();
-        final sink = MemorySink();
-        try {
-          final fmt = ext == 'docx' ? PdfOfficeFormat.docx : ext == 'pptx' ? PdfOfficeFormat.pptx : PdfOfficeFormat.xlsx;
-          await pdf.convertFromOffice(MemorySource(bytes), sink, format: fmt);
-        } finally {
-          pdf.dispose();
-        }
+        // 用自研渲染器转 PDF 预览：原生 convertFromOffice 只支持 base14+WinAnsi，
+        // 中文会全变成 ?，预览里根本没法看。
+        final bytes = OfficePdf.convert(
+          await File(widget.path).readAsBytes(),
+          ext == 'docx' ? OfficeKind.docx : ext == 'pptx' ? OfficeKind.pptx : OfficeKind.xlsx,
+        );
         final tmp = await getTemporaryDirectory();
         final out = p.join(tmp.path, 'preview_${DateTime.now().millisecondsSinceEpoch}.pdf');
-        await File(out).writeAsBytes(sink.takeBytes());
+        await File(out).writeAsBytes(await bytes);
         _pdfPath = out;
-        final pdf2 = Pdf();
+      }
+      final pdfPath = _pdfPath;
+      if (pdfPath != null) {
+        final pdf = Pdf();
+        final src = await FileSource.open(File(pdfPath));
         try {
-          _pages = (await pdf2.info(PdfInput(MemorySource(await File(out).readAsBytes())))).pageCount;
+          _pages = (await pdf.info(PdfInput(src))).pageCount;
         } finally {
-          pdf2.dispose();
+          await src.close();
+          pdf.dispose();
         }
       }
     } catch (e) {
@@ -194,28 +209,78 @@ class _FileViewerPageState extends State<FileViewerPage> {
       color: isDark ? const Color(0xFF1A1A1A) : const Color(0xFFE9E9E9),
       child: ListView.builder(
         padding: const EdgeInsets.all(12),
+        physics: const ClampingScrollPhysics(),
+        scrollCacheExtent: const ScrollCacheExtent.pixels(1200),
         itemCount: _pages,
-        itemBuilder: (_, i) => Padding(
-          padding: const EdgeInsets.only(bottom: 12),
-          child: FutureBuilder<Uint8List>(
-            future: _renderPage(i),
-            builder: (_, s) => s.hasData
-                ? ClipRRect(borderRadius: BorderRadius.circular(6), child: Image.memory(s.data!))
-                : const SizedBox(height: 240, child: Center(child: CircularProgressIndicator(strokeWidth: 2))),
-          ),
-        ),
+        // 用缓存的字节渲染：同一页只算一次，滚动到哪都不会重新起任务，
+        // 也就不会因为 item 高度反复变化把滚动位置顶回末尾。
+        itemBuilder: (_, i) {
+          final ratio = i < _ratios.length ? _ratios[i] : PdfPageSizes.a4;
+          final height = PdfPageSizes.heightFor(context, ratio);
+          final cached = _pageBytes[i];
+          final child = cached != null
+              ? Image.memory(cached, gaplessPlayback: true, width: double.infinity, height: height, fit: BoxFit.contain)
+              : FutureBuilder<Uint8List>(
+                  future: _pageFuture(i),
+                  builder: (_, s) {
+                    if (s.hasData) {
+                      return Image.memory(s.data!, gaplessPlayback: true, width: double.infinity, height: height, fit: BoxFit.contain);
+                    }
+                    return const Center(child: CircularProgressIndicator(strokeWidth: 2));
+                  },
+                );
+          // 高度先按页面真实比例固定：图片到货前后高度一致，滚动范围不会变，
+          // 也就不会出现"滑到底自动跳到末尾"。
+          return SizedBox(
+            height: height,
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: ClipRRect(borderRadius: BorderRadius.circular(6), child: child),
+            ),
+          );
+        },
       ),
     );
   }
 
+  /// 渲染排队：大文件（几十 MB、几百页）如果每页都并发开一个 isolate、
+  /// 各自把整份 PDF 解析一遍，会把内存和 CPU 抢死，页面永远停在转圈。
+  /// 这里用一条链把渲染串起来，一次只跑一页。
+  Future<void> _renderQueue = Future.value();
+
+  Future<Uint8List> _pageFuture(int i) {
+    final cached = _pageBytes[i];
+    if (cached != null) return Future.value(cached);
+    return _pageFutures.putIfAbsent(i, () {
+      final next = _renderQueue.then((_) => _renderPage(i));
+      _renderQueue = next.then((_) {}).catchError((_) {});
+      return next;
+    });
+  }
+
   Future<Uint8List> _renderPage(int i) async {
-    final pdf = Pdf();
+    final path = _pdfPath;
+    if (path == null) return Uint8List(0);
+    // 页面渲染是同步 FFI，放在主 isolate 上会把 UI 卡住（表现为返回键、
+    // 滚动都没反应）。这里在独立 isolate 里新建 Pdf/FileSource 渲染，
+    // 只把图片字节传回来。
     try {
-      final bmp = await pdf.readOnce(PdfInput(await FileSource.open(File(_pdfPath!))))
-          .bitmap(i, size: const PdfRenderSize.dpi(110));
-      return bmp.bytes;
-    } finally {
-      pdf.dispose();
+      final bytes = await Isolate.run(() async {
+        final pdf = Pdf();
+        final src = await FileSource.open(File(path));
+        try {
+          final bmp = await pdf.readOnce(PdfInput(src)).bitmap(i, size: const PdfRenderSize.dpi(110));
+          return bmp.bytes;
+        } finally {
+          await src.close();
+          pdf.dispose();
+        }
+      });
+      _pageBytes[i] = bytes;
+      return bytes;
+    } catch (_) {
+      // 单页失败就留空白，不要让整页永远转圈
+      return Uint8List(0);
     }
   }
 }

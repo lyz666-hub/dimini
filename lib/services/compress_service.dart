@@ -1,3 +1,4 @@
+// ignore_for_file: implementation_imports
 import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
@@ -5,14 +6,16 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
-import 'package:ffmpeg_kit_flutter_new_min_gpl/ffmpeg_kit.dart';
-import 'package:ffmpeg_kit_flutter_new_min_gpl/ffmpeg_session.dart';
-import 'package:ffmpeg_kit_flutter_new_min_gpl/ffprobe_kit.dart';
-import 'package:ffmpeg_kit_flutter_new_min_gpl/return_code.dart';
-import 'package:ffmpeg_kit_flutter_new_min_gpl/statistics.dart';
+import 'package:ffmpeg_kit_flutter_new_converter_gpl/ffmpeg_kit.dart';
+import 'package:ffmpeg_kit_flutter_new_converter_gpl/ffmpeg_session.dart';
+import 'package:ffmpeg_kit_flutter_new_converter_gpl/ffprobe_kit.dart';
+import 'package:ffmpeg_kit_flutter_new_converter_gpl/return_code.dart';
+import 'package:ffmpeg_kit_flutter_new_converter_gpl/statistics.dart';
 import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:path/path.dart' as p;
 import 'package:pdf_manipulator/pdf_manipulator.dart';
+import 'package:pdf_manipulator/src/io/file_sink.dart';
+import 'package:pdf_manipulator/src/io/file_source.dart';
 import 'package:pzip/pzip.dart' as pz;
 import '../models/compress_record.dart';
 
@@ -25,6 +28,41 @@ class CompressResult {
 
 class CompressService {
   static const imageExts = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'avif', 'svg', 'psd', 'bmp', 'heic'];
+
+  /// [PdfImagePolicy] 的预设名，用于跨 isolate 传递（对象本身不一定可发送）。
+  static String _policyName(PdfImagePolicy p) {
+    if (p == PdfImagePolicy.lossless) return 'lossless';
+    if (p == PdfImagePolicy.screen) return 'screen';
+    if (p == PdfImagePolicy.ebook) return 'ebook';
+    return 'print';
+  }
+
+  static PdfImagePolicy _policyOf(String name) => switch (name) {
+        'lossless' => PdfImagePolicy.lossless,
+        'screen' => PdfImagePolicy.screen,
+        'ebook' => PdfImagePolicy.ebook,
+        _ => PdfImagePolicy.print,
+      };
+
+  /// 在（后台）isolate 里完成一次 PDF 重压缩：文件流式读写，不把整份文件读进内存。
+  static Future<void> _compressPdfFile(String input, String out, String policyName) async {
+    final pdf = Pdf();
+    try {
+      final source = await FileSource.open(File(input));
+      try {
+        final sink = await FileSink.open(File(out));
+        try {
+          await pdf.compress(PdfInput(source), sink, images: _policyOf(policyName));
+        } finally {
+          await sink.close();
+        }
+      } finally {
+        await source.close();
+      }
+    } finally {
+      pdf.dispose();
+    }
+  }
   static const videoExts = ['mp4', 'mkv', 'mov', 'webm', 'avi', 'flv', 'wmv', 'm4v', '3gp', 'ts'];
   static const audioExts = ['wav', 'flac', 'alac', 'm4a', 'aac', 'mp3', 'opus', 'ogg'];
   static const docExts = ['doc', 'docx', 'pdf', 'xlsx', 'md', 'html', 'epub', 'pptx', 'ppt', 'txt'];
@@ -93,11 +131,27 @@ class CompressService {
       final out = p.join(dir, '${name}_dimini.gif');
       final s = math.sqrt(ratio.clamp(0.3, 1.0)).toStringAsFixed(3);
       final duration = await _durationMs(input);
-      onLog('$name: GIF 动图按比例缩小画面');
-      await _runFfmpeg(
-          '-y -i ${_q(input)} -vf "scale=trunc(iw*$s/2)*2:-2" -loop 0 ${_q(out)}', duration, onProgress, onLog);
+      onLog('$name: GIF 动图按比例缩小画面并重建调色板');
+      // 单次 palettegen/paletteuse：ffmpeg 默认的 GIF 编码器会逐帧 256 色调色板
+      // 且不做帧差，实测常把小 GIF 压大；先统计全局调色板再量化明显更省。
+      final ok = await _runFfmpeg(
+        '-y -i ${_q(input)} -vf '
+        '"fps=12,scale=trunc(iw*$s/2)*2:-2:flags=lanczos,split[a][b];'
+        '[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5" '
+        '-loop 0 ${_q(out)}',
+        duration,
+        onProgress,
+        onLog,
+      ).then((_) => true).catchError((Object e) {
+        onLog('$name: GIF 调色板重建失败（$e），改用普通缩放');
+        return false;
+      });
+      if (!ok) {
+        await _runFfmpeg('-y -i ${_q(input)} -vf "scale=trunc(iw*$s/2)*2:-2" -loop 0 ${_q(out)}',
+            duration, onProgress, onLog);
+      }
       onProgress(1);
-      return out;
+      return _noLarger(input, out);
     }
     if (ext == 'avif') {
       final out = p.join(dir, '${name}_dimini.jpg');
@@ -120,21 +174,100 @@ class CompressService {
     }
     final outExt = ext == 'png' ? 'png' : ext == 'webp' ? 'webp' : 'jpg';
     final out = p.join(dir, '${name}_dimini.$outExt');
-    onProgress(0.3);
-    final result = await FlutterImageCompress.compressAndGetFile(
+    onProgress(0.25);
+    // 只给一次固定质量，对"已经很省"的源图经常压不动（甚至变大）。
+    // 这里按 质量→体积 试探 2~3 档，取明显更小的那个；PNG 走无损、不重复试。
+    final format = outExt == 'png'
+        ? CompressFormat.png
+        : outExt == 'webp'
+            ? CompressFormat.webp
+            : CompressFormat.jpeg;
+    var quality = (ratio * 100).round().clamp(10, 100);
+    var best = await FlutterImageCompress.compressAndGetFile(
       input,
       out,
-      quality: (ratio * 100).round().clamp(10, 100),
-      format: outExt == 'png'
-          ? CompressFormat.png
-          : outExt == 'webp'
-              ? CompressFormat.webp
-              : CompressFormat.jpeg,
+      quality: quality,
+      format: format,
       minWidth: 1280,
       minHeight: 1280,
     );
-    if (result == null) throw Exception('图片压缩失败');
+    if (best == null) throw Exception('图片压缩失败');
+    if (format != CompressFormat.png) {
+      final originalLen = await File(input).length();
+      var bestLen = await File(out).length();
+      var tries = 0;
+      while (tries < 2 && quality > 25 && bestLen > originalLen * 0.85) {
+        quality = (quality * 0.65).round().clamp(10, 100);
+        final tmp = p.join(dir, '${name}_dimini_try$tries.$outExt');
+        final next = await FlutterImageCompress.compressAndGetFile(
+          input,
+          tmp,
+          quality: quality,
+          format: format,
+          minWidth: 1280,
+          minHeight: 1280,
+        );
+        if (next == null) break;
+        final nextLen = await File(tmp).length();
+        if (nextLen < bestLen) {
+          bestLen = nextLen;
+          await File(tmp).rename(out);
+        } else {
+          try {
+            await File(tmp).delete();
+          } catch (_) {}
+        }
+        tries++;
+      }
+    }
     onProgress(1);
+    // 西文：JPEG 之外再试一次 WebP（libwebp 编码，同质量通常小 15%~30%）。
+    // 只有明显更小才换，避免"静默改变用户文件格式"带来困扰。
+    if (outExt == 'jpg') {
+      final webpOut = p.join(dir, '${name}_dimini.webp');
+      try {
+        final webp = await FlutterImageCompress.compressAndGetFile(
+          input,
+          webpOut,
+          quality: quality,
+          format: CompressFormat.webp,
+          minWidth: 1280,
+          minHeight: 1280,
+        );
+        if (webp != null) {
+          final jpgLen = await File(out).length();
+          final webpLen = await File(webpOut).length();
+          if (webpLen < jpgLen * 0.92) {
+            try {
+              await File(out).delete();
+            } catch (_) {}
+            onLog('$name: 改用 WebP 编码（比 JPEG 小 ${(((jpgLen - webpLen) / jpgLen) * 100).round()}%）');
+            return await _noLarger(input, webpOut);
+          }
+          try {
+            await File(webpOut).delete();
+          } catch (_) {}
+        }
+      } catch (_) {
+        // 设备不支持 WebP 编码时忽略，继续用 JPEG 结果
+      }
+    }
+    return _noLarger(input, out);
+  }
+
+  /// 压缩结果反而变大时用原文件顶替：小图/已高压缩的 PNG、WebP 重编码后
+  /// 体积涨是常态，"压缩"反而变大对用户是明确的负面体验。
+  Future<String> _noLarger(String input, String out) async {
+    try {
+      final inLen = await File(input).length();
+      final outLen = await File(out).length();
+      if (outLen >= inLen && out != input) {
+        try {
+          await File(out).delete();
+        } catch (_) {}
+        return input;
+      }
+    } catch (_) {}
     return out;
   }
 
@@ -149,10 +282,21 @@ class CompressService {
     final scale = (ratio <= 0 ? 0.6 : ratio).clamp(0.3, 1.0);
     final s = math.sqrt(scale).toStringAsFixed(3);
     final crf = (23 + 14 * (1 - ratio)).round().clamp(23, 37);
+    // 按源文件码率 × 压缩比给出目标码率：CRF 只保证"画质档位"，
+    // 源本身低码率（如 1080p 2.6Mbps）用 ultrafast 重编码反而会变大。
+    final inBytes = await File(input).length();
+    final srcKbps = duration > 0 ? inBytes * 8 / duration : 0.0;
+    final targetKbps = srcKbps > 0 ? (srcKbps * scale).round().clamp(150, 12000) : 0;
+    final rateArgs = targetKbps > 0
+        ? '-b:v ${targetKbps}k -maxrate ${(targetKbps * 1.3).round()}k '
+            '-bufsize ${(targetKbps * 2).round()}k'
+        : '-crf $crf';
+    // 短视频用更慢的 preset（同码率下画质更好、体积更小），长视频优先速度。
+    final preset = duration > 0 && duration <= 60000 ? 'medium' : 'veryfast';
     final cmd =
-        "-y -i ${_q(input)} -vf \"scale=-2:'min(trunc(ih*$s/2)*2,$maxHeight)'\" -c:v libx264 -crf $crf -preset ultrafast -c:a aac -b:a 128k -sn -dn -movflags +faststart ${_q(out)}";
+        "-y -i ${_q(input)} -vf \"scale=-2:'min(trunc(ih*$s/2)*2,$maxHeight)'\" -c:v libx264 $rateArgs -preset $preset -c:a aac -b:a 128k -sn -dn -movflags +faststart ${_q(out)}";
     await _runFfmpeg(cmd, duration, onProgress, onLog);
-    return out;
+    return _noLarger(input, out);
   }
 
   // ---------------- 音频 ----------------
@@ -161,7 +305,11 @@ class CompressService {
       void Function(double) onProgress, void Function(String) onLog) async {
     final ext = extOf(input);
     final duration = await _durationMs(input);
-    final kbps = (320 * ratio).round().clamp(64, 320);
+    // 目标码率同时受"档位"和"源码率"约束：源本身只有 100kbps 时按 192k 重编码
+    // 反而变大（无损格式如短 flac 尤其明显），所以取两者的较小值。
+    final srcKbps = duration > 0 ? File(input).lengthSync() * 8 / duration : 0.0;
+    final wanted = (320 * ratio).round();
+    final kbps = (srcKbps > 0 ? math.min(wanted, (srcKbps * ratio).round()) : wanted).clamp(48, 320);
     String out;
     String codec;
     if (ext == 'wav' || ext == 'flac' || ext == 'alac') {
@@ -182,7 +330,7 @@ class CompressService {
       codec = '-c:a libvorbis -b:a ${kbps}k';
     }
     await _runFfmpeg('-y -i ${_q(input)} $codec ${_q(out)}', duration, onProgress, onLog);
-    return out;
+    return _noLarger(input, out);
   }
 
   Future<void> _runFfmpeg(String cmd, int durationMs, void Function(double) onProgress,
@@ -218,53 +366,89 @@ class CompressService {
   Future<int> _durationMs(String path) async {
     try {
       final info = await FFprobeKit.getMediaInformation(path);
-      final ms = info.getMediaInformation()?.getDuration();
-      if (ms != null) return double.tryParse(ms)?.toInt() ?? 0;
+      final dur = info.getMediaInformation()?.getDuration();
+      // ffprobe 的 duration 是"秒"的字符串（如 "17.03"），不是毫秒。早期版本
+      // 直接 toInt() 当毫秒用，导致按码率估目标值时算出上百万 kbps，
+      // 1080p 视频反而被重编码放大。
+      final secs = dur == null ? null : double.tryParse(dur);
+      if (secs != null && secs > 0) return (secs * 1000).round();
     } catch (_) {}
     return 0;
   }
 
   // ---------------- 打包（zip / 7z） ----------------
 
+  /// 打包在独立 isolate 里做（压缩纯 Dart，几万个小文件会占满主线程），
+  /// 进度用 [SendPort] 传字节数回主 isolate —— 绝不能把回调闭包塞进
+  /// `Isolate.run`，闭包捕获了 State/ChangeNotifier，会抛
+  /// "Illegal argument in isolate message" 并甩出一大段看不懂的栈。
   Future<String> _packArchive(List<String> inputs, String dir, String name, double ratio,
       void Function(double) onProgress, void Function(String) onLog, String archiveFormat) async {
     final out = p.join(dir, '${name}_dimini${archiveExt(archiveFormat)}');
-    final total = inputs.fold(0, (s, i) => s + File(i).lengthSync());
-    var done = 0;
+    var total = 0;
+    for (final i in inputs) {
+      try {
+        total += File(i).lengthSync();
+      } catch (_) {
+        // 读不到的单个文件不影响整体，真正写条目时会抛出更具体的错误
+      }
+    }
     onProgress(0.05);
-    await Isolate.run(() => _writeArchive(inputs, out, archiveFormat, total, (b) {
-      done += b;
-      onProgress((0.05 + 0.9 * done / (total == 0 ? 1 : total)).clamp(0, 0.95));
-    }));
+
+    final progress = ReceivePort();
+    final errors = ReceivePort();
+    final exits = ReceivePort();
+    final done = Completer<void>();
+    var written = 0;
+
+    progress.listen((msg) {
+      if (msg is! int) return;
+      written += msg;
+      final pct = 0.05 + 0.9 * written / (total == 0 ? 1 : total);
+      onProgress(pct.clamp(0, 0.95));
+    });
+    errors.listen((msg) {
+      if (done.isCompleted) return;
+      final error = msg is List && msg.isNotEmpty ? msg.first : msg;
+      done.completeError(error is String ? Exception(error) : error);
+    });
+    exits.listen((_) {
+      if (!done.isCompleted) done.complete();
+    });
+
+    try {
+      await Isolate.spawn<_ArchiveJob>(
+        _writeArchiveWorker,
+        _ArchiveJob(progress.sendPort, inputs, out, archiveFormat),
+        onError: errors.sendPort,
+        onExit: exits.sendPort,
+        errorsAreFatal: true,
+      );
+      await done.future;
+    } catch (e) {
+      // 半成品不留在用户目录里，错误文案保持一句人话（详细原因写进日志）
+      try {
+        final f = File(out);
+        if (f.existsSync()) f.deleteSync();
+      } catch (_) {}
+      onLog('打包失败：${_shortError(e)}');
+      rethrow;
+    } finally {
+      progress.close();
+      errors.close();
+      exits.close();
+    }
+
     onProgress(1);
+    // 单文件打包时常出现"包比原文件还大"（如 73B 的 csv 压成 210B 的 zip），
+    // 多文件打包是为了合并成一个文件，体积变大仍保留。
+    if (inputs.length == 1) return _noLarger(inputs.first, out);
     return out;
   }
 
-  static Future<void> _writeArchive(
-      List<String> inputs, String out, String archiveFormat, int total, void Function(int) onBytes) async {
-    final writer = await pz.ArchiveWriter.create(
-      out,
-      archiveFormat == '7z' ? pz.ArchiveFormat.sevenZip : pz.ArchiveFormat.zip,
-      options: pz.WriteOptions(level: 9, solid: archiveFormat == '7z'),
-      onProgress: onBytes,
-    );
-    try {
-      final used = <String>{};
-      for (final i in inputs) {
-        var entry = p.basename(i);
-        var n = 1;
-        final base = p.basenameWithoutExtension(i);
-        final ext = p.extension(i);
-        while (!used.add(entry)) {
-          entry = '${base}(${n++})$ext';
-        }
-        await writer.addFile(i, entry);
-      }
-      await writer.close();
-    } catch (_) {
-      await writer.abort();
-      rethrow;
-    }
+  static String _shortError(Object e) {
+    final raw = e.toString().replaceAll(RegExp(r'\s+'), ' ').trim();
+    return raw.length <= 160 ? raw : '${raw.substring(0, 160)}…';
   }
 
   // ---------------- 文档 ----------------
@@ -272,36 +456,48 @@ class CompressService {
   Future<String> _documentContent(String input, String dir, String name, double ratio,
       void Function(double) onProgress, void Function(String) onLog, String archiveFormat) async {
     final ext = '.${extOf(input)}';
-    final bytes = await File(input).readAsBytes();
-    final originalSize = bytes.length;
-    onProgress(0.4);
+    final originalSize = await File(input).length();
+    onProgress(0.15);
 
     if (ext == '.pdf') {
-      final policy = ratio <= 0.4
-          ? PdfImagePolicy.screen
-          : ratio <= 0.7
-              ? PdfImagePolicy.ebook
-              : PdfImagePolicy.print;
-      final pdf = Pdf();
-      final sink = MemorySink();
-      try {
-        await pdf.compress(PdfInput(MemorySource(Uint8List.fromList(bytes))), sink, images: policy);
-      } finally {
-        pdf.dispose();
-      }
-      final result = sink.takeBytes();
+      // 图片重编码（降到 100–200dpi）在 300 页级的大 PDF 上会占用海量内存并长时间
+      // 卡住界面，大文件改用无损策略（只重压流、去重图片，体积仍会变小）。
+      final heavy = originalSize <= 8 * 1024 * 1024;
+      final policy = !heavy
+          ? PdfImagePolicy.lossless
+          : ratio <= 0.4
+              ? PdfImagePolicy.screen
+              : ratio <= 0.7
+                  ? PdfImagePolicy.ebook
+                  : PdfImagePolicy.print;
       final out = p.join(dir, '${name}_dimini.pdf');
-      await File(out).writeAsBytes(result);
-      if (result.length >= originalSize * 0.97) {
+      var compressedSize = 0;
+      // 放到后台 isolate 跑：pdf_oxide 的压缩是同步 FFI 调用，留在主 isolate 会把
+      // 界面连同动画一起冻住（用户反馈的"黑屏卡死"）。失败再回主 isolate 兜底。
+      try {
+        await Isolate.run(() => _compressPdfFile(input, out, _policyName(policy)));
+      } catch (e) {
+        await _compressPdfFile(input, out, _policyName(policy));
+      }
+      compressedSize = await File(out).length();
+      if (compressedSize >= originalSize * 0.97) {
         onLog('$name: PDF 里没有可压缩的图片（可能是纯文字 PDF），体积基本不变');
       } else {
-        onLog('$name: PDF 内图片已压到 ${policy == PdfImagePolicy.screen ? 100 : policy == PdfImagePolicy.ebook ? 150 : 200} dpi');
+        onLog('$name: PDF 已重压缩（${heavy ? '图片降采样' : '大文件无损重压'}）');
       }
       onProgress(1);
       return out;
     }
 
     if (const ['.docx', '.xlsx', '.pptx', '.epub'].contains(ext)) {
+      final bytes = await File(input).readAsBytes();
+      onProgress(0.35);
+      // 纯 Dart 的解包/重打包会把整份文档展开在内存里，超大文件直接降级为打包，
+      // 避免低内存机型直接 OOM 或长时间卡住界面
+      if (bytes.length > 96 * 1024 * 1024) {
+        onLog('$name: 文件过大（${(bytes.length / 1048576).toStringAsFixed(0)} MB），改为 ${archiveFormat.toUpperCase()} 打包');
+        return _packArchive([input], dir, name, ratio, onProgress, onLog, archiveFormat);
+      }
       try {
         final archive = ZipDecoder().decodeBytes(bytes);
         final rebuilt = Archive();
@@ -354,5 +550,46 @@ class CompressService {
 
     onLog('$name: .$ext 是文本/旧格式，改为 ${archiveFormat.toUpperCase()} 打包');
     return _packArchive([input], dir, name, ratio, onProgress, onLog, archiveFormat);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 打包 isolate 的入口（顶层函数 + 只含可发送字段的数据包）
+// ---------------------------------------------------------------------------
+
+class _ArchiveJob {
+  _ArchiveJob(this.progress, this.inputs, this.out, this.archiveFormat);
+
+  final SendPort progress;
+  final List<String> inputs;
+  final String out;
+  final String archiveFormat;
+}
+
+Future<void> _writeArchiveWorker(_ArchiveJob job) async {
+  final writer = await pz.ArchiveWriter.create(
+    job.out,
+    job.archiveFormat == '7z' ? pz.ArchiveFormat.sevenZip : pz.ArchiveFormat.zip,
+    options: pz.WriteOptions(level: 9, solid: job.archiveFormat == '7z'),
+    onProgress: job.progress.send,
+  );
+  try {
+    final used = <String>{};
+    for (final input in job.inputs) {
+      var entry = p.basename(input);
+      var n = 1;
+      final base = p.basenameWithoutExtension(input);
+      final ext = p.extension(input);
+      while (!used.add(entry)) {
+        entry = '$base(${n++})$ext';
+      }
+      await writer.addFile(input, entry);
+    }
+    await writer.close();
+  } catch (_) {
+    try {
+      await writer.abort();
+    } catch (_) {}
+    rethrow;
   }
 }

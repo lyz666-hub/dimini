@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 import '../app/theme.dart';
+import 'dimini_logo.dart';
 
 /// 左上角品牌字 + 小号副标题，主页 / 历史 / 设置共用
 class BrandHeader extends StatelessWidget {
@@ -18,7 +19,7 @@ class BrandHeader extends StatelessWidget {
         Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('Dimini', style: TextStyle(fontFamily: 'MaShanZheng', fontSize: 36, color: brand, height: 1)),
+            DiminiLogo(height: 27, color: brand),
             const SizedBox(height: 6),
             Text(subtitle, style: TextStyle(fontSize: 13, color: fg.withValues(alpha: 0.55), letterSpacing: 1)),
           ],

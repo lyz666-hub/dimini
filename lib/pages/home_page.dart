@@ -1,7 +1,8 @@
+import 'dart:async';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
-import 'package:permission_handler/permission_handler.dart';
 import '../app/theme.dart';
 import '../providers/compress_state.dart';
 import '../providers/convert_state.dart';
@@ -9,11 +10,13 @@ import '../services/convert_service.dart';
 import '../widgets/batch_mode_sheet.dart';
 import '../widgets/convert_section.dart';
 import '../widgets/doc_mode_sheet.dart';
+import '../widgets/dimini_logo.dart';
 import '../widgets/file_tile.dart';
 import '../widgets/result_sheet.dart';
-import '../widgets/source_sheet.dart';
 import '../widgets/upload_card.dart';
-import 'dir_pick_page.dart';
+import '../widgets/unzip_section.dart';
+import '../services/unzip_service.dart';
+import 'unzip_page.dart';
 import 'file_viewer_page.dart';
 import 'image_order_page.dart';
 
@@ -26,6 +29,48 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> {
+  /// 拖动时页面要能自动滚动，所以列表必须有 controller。
+  final ScrollController _scroll = ScrollController();
+
+  /// 拖动中的指针全局坐标：转换模块靠它算"离哪张卡片最近"。
+  final ValueNotifier<Offset?> _dragPos = ValueNotifier<Offset?>(null);
+
+  Timer? _autoScroll;
+  int _autoScrollDir = 0;
+
+  @override
+  void dispose() {
+    _autoScroll?.cancel();
+    _scroll.dispose();
+    _dragPos.dispose();
+    super.dispose();
+  }
+
+  /// 拖到屏幕上下边缘时自动滚动页面（手指不动，页面自己走）。
+  void _onDragUpdate(Offset global) {
+    _dragPos.value = global;
+    final h = MediaQuery.of(context).size.height;
+    // 上边缘 140 内向上滚、下边缘 180 内向下滚（底部还要露出"解压"模块）
+    final dir = global.dy > h - 180 ? 1 : (global.dy < 140 ? -1 : 0);
+    if (dir == _autoScrollDir) return;
+    _autoScrollDir = dir;
+    _autoScroll?.cancel();
+    if (dir == 0) return;
+    _autoScroll = Timer.periodic(const Duration(milliseconds: 16), (_) {
+      if (!_scroll.hasClients) return;
+      final pos = _scroll.position;
+      final next = (pos.pixels + dir * 14).clamp(pos.minScrollExtent, pos.maxScrollExtent);
+      if (next == pos.pixels) return;
+      _scroll.jumpTo(next);
+    });
+  }
+
+  void _onDragEnd() {
+    _autoScrollDir = 0;
+    _autoScroll?.cancel();
+    _dragPos.value = null;
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -45,7 +90,7 @@ class _HomePageState extends State<HomePage> {
             children: [
               Padding(
                 padding: const EdgeInsets.fromLTRB(18, 8, 18, 0),
-                child: Text('Dimini', style: TextStyle(fontFamily: 'MaShanZheng', fontSize: 36, color: brand, height: 1)),
+                child: DiminiLogo(height: 27, color: brand),
               ),
               const SizedBox(height: 6),
               Expanded(
@@ -54,6 +99,7 @@ class _HomePageState extends State<HomePage> {
                   curve: Curves.easeOut,
                   opacity: widget.contentVisible ? 1 : 0,
                   child: ListView(
+                    controller: _scroll,
                     padding: const EdgeInsets.fromLTRB(18, 0, 18, 24),
                     children: [
                       if (st.running)
@@ -68,13 +114,19 @@ class _HomePageState extends State<HomePage> {
                           const SizedBox(height: 12),
                           ConstrainedBox(
                             constraints: const BoxConstraints(maxHeight: 220),
-                            child: ListView.builder(
-                              shrinkWrap: true,
-                              itemCount: st.files.length,
-                              itemBuilder: (_, i) => FileTile(
-                                file: st.files[i],
-                                onRemove: () => st.removeFile(st.files[i]),
-                                onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => FileViewerPage(path: st.files[i].path))),
+                            child: SingleChildScrollView(
+                              child: Column(
+                                children: [
+                                  for (final f in st.files)
+                                    FileTile(
+                                      key: ValueKey(f.path),
+                                      file: f,
+                                      onRemove: () => st.removeFile(f),
+                                      onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => FileViewerPage(path: f.path))),
+                                      onDragUpdate: _onDragUpdate,
+                                      onDragEnd: _onDragEnd,
+                                    ),
+                                ],
                               ),
                             ),
                           ),
@@ -115,7 +167,9 @@ class _HomePageState extends State<HomePage> {
                           ),
                         ),
                         const SizedBox(height: 20),
-                        ConvertSection(onTap: _convert),
+                        ConvertSection(onTap: _convert, onDropFile: _convertDropped, dragPosition: _dragPos),
+                        const SizedBox(height: 16),
+                        UnzipSection(onPick: _pickArchive, onDropFile: _openUnzip, dragPosition: _dragPos),
                       ],
                     ],
                   ),
@@ -128,37 +182,46 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  /// 点上传图标：弹三行来源（微信 / QQ / 本地）
+  /// 点上传图标：直接从本地文件选择。
+  /// （Android 13+ 起系统不再允许直接读微信/QQ 私有目录，微信/QQ 里的文件走
+  ///  "用其他应用打开 → Dimini" 的系统分享入口，不再单独做导入菜单）
   Future<void> _pickSource() async {
-    final source = await SourceSheet.show(context);
-    if (source == null || !mounted) return;
-    if (source == 'local') {
-      await compressState.pickFiles();
+    await compressState.pickFiles();
+  }
+  /// 点"解压压缩包"：选一个压缩包进解压页。
+  Future<void> _pickArchive() async {
+    if (compressState.running || convertState.running) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('正在处理别的任务，稍等一下')));
       return;
     }
-    final dirs = source == 'wechat' ? CompressState.wechatDirs : CompressState.qqDirs;
-    final title = source == 'wechat' ? '微信聊天文件' : 'QQ聊天文件';
-    var readable = CompressState.readableDirs(dirs);
-    if (readable.isEmpty) {
-      final granted = await Permission.manageExternalStorage.request();
-      if (granted.isGranted) readable = CompressState.readableDirs(dirs);
-    }
-    if (!mounted) return;
-    if (readable.isNotEmpty) {
-      final picked = await Navigator.push<List<String>>(
-        context,
-        MaterialPageRoute(builder: (_) => DirPickPage(title: title, dirs: readable)),
-      );
-      if (picked != null && picked.isNotEmpty) await compressState.addPaths(picked);
-      return;
-    }
-    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-      content: Text('系统不允许 Dimini 直接读取这个目录，已打开系统选择器；也可以在微信里点“用其他应用打开 → Dimini”'),
-    ));
-    final picked = await FilePicker.pickFiles(initialDirectory: dirs.first);
-    if (picked.isNotEmpty) await compressState.addPaths(picked.map((f) => f.path).whereType<String>().toList());
+    // 用 FileType.any 而不是按扩展名过滤：Android 的 MimeTypeMap 里没有
+    // 7z / xz / zst 这些类型，按扩展名过滤会让这些文件在选择器里直接消失。
+    final picked = await FilePicker.pickFiles(dialogTitle: '选择压缩包');
+    if (picked.isEmpty || !mounted) return;
+    final path = picked.first.path;
+    if (path == null) return;
+    await _openUnzip(path);
   }
 
+  /// 长按文件卡片拖到"解压"模块松手：同一个入口，按路径打开。
+  Future<void> _openUnzip(String path) async {
+    if (UnzipService.supports(path) == false) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('这个文件不是压缩包，换成 zip / 7z / rar 试试')));
+      return;
+    }
+    try {
+      await UnzipService.validate(path);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(UnzipService.humanError(e))));
+      return;
+    }
+    if (!mounted) return;
+    await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => UnzipPage(archivePath: path, displayName: path.split(RegExp(r'[/\\]')).last)),
+    );
+  }
   Future<void> _convert(ConvertTarget target) async {
     var imageFormat = 'jpg';
     var pptxMode = 'layout';
@@ -170,9 +233,68 @@ class _HomePageState extends State<HomePage> {
       pptxMode = await _pickPptxMode() ?? '';
       if (pptxMode.isEmpty || !mounted) return;
     }
-    final picked = await FilePicker.pickFiles(type: FileType.custom, allowedExtensions: target.accept);
+    // 办公文档不要按扩展名过滤：Android 的 MimeTypeMap 对 .ppt/.doc/.xls 这类
+    // 老格式、以及某些定制系统上的 OOXML 映射并不完整，按扩展名过滤会出现
+    // "文件在选择器里能看见、但点了没反应"。这里放开类型，选完自己校验。
+    final officeTargets = {
+      'docx_to_pdf',
+      'pptx_to_pdf',
+      'xlsx_to_pdf',
+      'pdf_to_docx',
+      'pdf_to_pptx',
+      'pdf_to_xlsx',
+    };
+    final isOffice = officeTargets.contains(target.id);
+    final picked = isOffice
+        ? await FilePicker.pickFiles(dialogTitle: '选择文件')
+        : await FilePicker.pickFiles(type: FileType.custom, allowedExtensions: target.accept);
     var paths = picked.map((f) => f.path).whereType<String>().toList();
     if (paths.isEmpty || !mounted) return;
+    if (isOffice) {
+      final lowerAccept = target.accept.map((e) => '.$e').toList();
+      paths = paths
+          .where((path) => lowerAccept.any((ext) => path.toLowerCase().endsWith(ext)))
+          .toList();
+      if (paths.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('请选择 ${target.accept.map((e) => e.toUpperCase()).join(' / ')} 文件')),
+        );
+        return;
+      }
+    }
+    await _runConvert(target, paths, imageFormat: imageFormat, pptxMode: pptxMode);
+  }
+
+  /// 把首页已选的文件（长按拖拽）直接丢进某个转换目标里。
+  Future<void> _convertDropped(ConvertTarget target, String path) async {
+    if (compressState.running) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('正在压缩，等这一批完成后再转换')));
+      return;
+    }
+    if (convertState.running) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('上一个转换还没结束')));
+      return;
+    }
+    var imageFormat = 'jpg';
+    var pptxMode = 'layout';
+    if (target.id == 'image_format') {
+      imageFormat = await _pickImageFormat() ?? '';
+      if (imageFormat.isEmpty || !mounted) return;
+    }
+    if (target.id == 'pdf_to_pptx') {
+      pptxMode = await _pickPptxMode() ?? '';
+      if (pptxMode.isEmpty || !mounted) return;
+    }
+    await _runConvert(target, [path], imageFormat: imageFormat, pptxMode: pptxMode);
+  }
+
+  Future<void> _runConvert(
+    ConvertTarget target,
+    List<String> inputPaths, {
+    String imageFormat = 'jpg',
+    String pptxMode = 'layout',
+  }) async {
+    var paths = inputPaths;
     if (target.id == 'images_to_pdf' && paths.length > 1) {
       final ordered = await Navigator.push<List<String>>(
         context,
@@ -201,7 +323,12 @@ class _HomePageState extends State<HomePage> {
     if (!mounted) return;
     Navigator.pop(context);
     if (!ok) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(convertState.error)));
+      final message = convertState.error;
+      if (message.contains('旧版')) {
+        await _showLegacyOfficeSheet(message, paths.first);
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
       return;
     }
     await showModalBottomSheet(
@@ -212,12 +339,72 @@ class _HomePageState extends State<HomePage> {
         fileName: p.basename(convertState.lastOutput),
         onSave: () async {
           final saved = await convertState.saveLast();
-          if (!context.mounted) return;
+          if (!mounted) return;
+          // 提示条会被底部弹层挡住，先关掉弹层再提示
+          Navigator.pop(context);
           ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(content: Text(saved ? '已保存到手机 下载/Dimini 文件夹' : '保存失败，请用“转发”里的保存到文件')));
+              SnackBar(
+            content: Text(saved
+                ? '已保存到手机 下载/Dimini 文件夹'
+                : '保存失败：${compressState.lastSaveError ?? '请检查存储空间后重试'}'),
+          ));
         },
         onShare: () => convertState.shareLast(),
         onClose: () => Navigator.pop(context),
+      ),
+    );
+  }
+
+  /// 旧版 .doc/.xls/.ppt 没法在端上排版：给一条能走通的路（交给 WPS/Office 另存为）。
+  Future<void> _showLegacyOfficeSheet(String message, String path) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      barrierColor: Colors.black.withValues(alpha: 0.4),
+      builder: (sheetContext) => Container(
+        margin: const EdgeInsets.all(12),
+        padding: const EdgeInsets.fromLTRB(20, 22, 20, 16),
+        decoration: BoxDecoration(
+          color: Theme.of(context).cardColor,
+          borderRadius: BorderRadius.circular(22),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('旧版 Office 格式',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
+            const SizedBox(height: 10),
+            Text(message,
+                style: TextStyle(
+                  fontSize: 13,
+                  height: 1.5,
+                  color: Theme.of(context).textTheme.bodySmall?.color,
+                )),
+            const SizedBox(height: 18),
+            SizedBox(
+              width: double.infinity,
+              height: 46,
+              child: FilledButton.icon(
+                onPressed: () {
+                  Navigator.pop(sheetContext);
+                  convertState.sharePath(path);
+                },
+                icon: const Icon(Icons.open_in_new, size: 18),
+                label: const Text('用其他应用打开'),
+              ),
+            ),
+            const SizedBox(height: 8),
+            SizedBox(
+              width: double.infinity,
+              height: 46,
+              child: OutlinedButton(
+                onPressed: () => Navigator.pop(sheetContext),
+                child: const Text('知道了'),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -301,9 +488,13 @@ class _HomePageState extends State<HomePage> {
           compressed: st.lastResult!.compressedSize,
           onSave: () async {
             final ok = await st.saveToPhone(st.lastOutputs);
-            if (!context.mounted) return;
+            if (!mounted) return;
+            // 提示条会被底部弹层挡住，先关掉弹层再提示
+            Navigator.pop(context);
             ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-              content: Text(ok ? '已保存到手机 下载/Dimini 文件夹' : '保存失败，请用“分享”里的保存到文件'),
+              content: Text(ok
+                  ? '已保存到手机 下载/Dimini 文件夹'
+                  : '保存失败：${st.lastSaveError ?? '请检查存储空间后重试'}'),
             ));
           },
           onShare: () => st.shareLast(),

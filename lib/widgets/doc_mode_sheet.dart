@@ -7,6 +7,10 @@ class DocModeSheet extends StatelessWidget {
 
   static Future<String?> show(BuildContext context) => showModalBottomSheet<String>(
         context: context,
+        // 内容高度由自身决定（isScrollControlled），避免被 9/16 屏高裁切后
+        // 首行卡片画在可见区外、点不到。
+        isScrollControlled: true,
+        useSafeArea: true,
         backgroundColor: Colors.transparent,
         barrierColor: Colors.black.withValues(alpha: 0.4),
         builder: (_) => const DocModeSheet(),
@@ -77,10 +81,14 @@ class _Option extends StatelessWidget {
     return Material(
       color: Colors.white.withValues(alpha: 0.08),
       borderRadius: BorderRadius.circular(18),
+      clipBehavior: Clip.antiAlias,
       child: InkWell(
         borderRadius: BorderRadius.circular(18),
         onTap: onTap,
-        child: Padding(
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: onTap,
+          child: Padding(
           padding: const EdgeInsets.all(16),
           child: Row(
             children: [
@@ -98,6 +106,7 @@ class _Option extends StatelessWidget {
               ),
               const Icon(Icons.chevron_right, color: Colors.white38),
             ],
+          ),
           ),
         ),
       ),

@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="ic_launcher_background">#FFFFFF</color>
+    <color name="ic_launcher_background">#067945</color>
+    <!-- 原生启动窗口底色：必须与 Flutter 启动页（scaffoldBackgroundColor）一致，
+         否则从原生启动图切到 Flutter 首帧时会闪一下 -->
+    <color name="splash_background">#FFFFFF</color>
 </resources>

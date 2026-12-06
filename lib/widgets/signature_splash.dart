@@ -1,8 +1,15 @@
+import 'dart:math' as math;
 import 'dart:ui' show lerpDouble;
 
 import 'package:material_ui/material_ui.dart';
 import '../app/theme.dart';
+import 'dimini_logo.dart';
 
+/// 启动页：字标从小弹出 → 扫光 → 收缩并飞向左上角，最后交给常驻 Logo。
+///
+/// 动画时间线保持不变（0.02–0.16 弹出、0.3–0.56 扫光、0.58–0.82 收缩移动、
+/// 0.82 起背景淡出、0.9 起字标淡出）。字标由原来的 Xingkai 文字换成图片 Logo，
+/// 高宽比改用 [DiminiLogo.aspect] 预先算，避免依赖 TextPainter 布局。
 class SignatureSplash extends StatefulWidget {
   final VoidCallback onFinished;
   final VoidCallback onShrinkStarted;
@@ -19,7 +26,12 @@ class _SignatureSplashState extends State<SignatureSplash> with SingleTickerProv
   )..forward();
 
   static const _bigSize = 96.0;
-  static const _smallSize = 36.0;
+  static const _smallSize = 27.0;
+
+  /// 图片字标是 4.668:1 的横幅，按高度 96 会横到屏幕外，弹出阶段改为按屏宽取
+  /// 高度的上限（最多占屏宽 70%），最终仍收缩到标题栏的 27。
+  static double _bigHeightFor(double screenWidth) =>
+      math.min(_bigSize, screenWidth * 0.70 / DiminiLogo.aspect);
 
   bool _shrinkNotified = false;
   bool _finishScheduled = false;
@@ -55,16 +67,10 @@ class _SignatureSplashState extends State<SignatureSplash> with SingleTickerProv
         final isDark = Theme.of(context).brightness == Brightness.dark;
         final color = isDark ? DiminiColors.greenLight : DiminiColors.green;
 
-        final fontSize = lerpDouble(_bigSize, _smallSize, move)!;
-        final style = TextStyle(fontFamily: 'MaShanZheng', fontSize: fontSize, color: color, height: 1, letterSpacing: 0);
-        final painter = TextPainter(
-          text: TextSpan(text: 'Dimini', style: style),
-          textDirection: TextDirection.ltr,
-          textScaler: MediaQuery.textScalerOf(context),
-        )..layout();
-
-        final bigLeft = (size.width - painter.width) / 2;
-        final bigTop = (size.height - painter.height) / 2;
+        final logoHeight = lerpDouble(_bigHeightFor(size.width), _smallSize, move)!;
+        final logoWidth = logoHeight * DiminiLogo.aspect;
+        final bigLeft = (size.width - logoWidth) / 2;
+        final bigTop = (size.height - logoHeight) / 2;
         final left = lerpDouble(bigLeft, 18, move)!;
         final top = lerpDouble(bigTop, padTop + 8, move)!;
 
@@ -81,7 +87,7 @@ class _SignatureSplashState extends State<SignatureSplash> with SingleTickerProv
                 top: top,
                 child: Opacity(
                   opacity: 1 - textFade,
-                  child: _Word(t: t, sweep: sweep, style: style),
+                  child: _Mark(t: t, sweep: sweep, height: logoHeight, color: color),
                 ),
               ),
             ],
@@ -92,19 +98,27 @@ class _SignatureSplashState extends State<SignatureSplash> with SingleTickerProv
   }
 }
 
-class _Word extends StatelessWidget {
+class _Mark extends StatelessWidget {
   final double t;
   final double sweep;
-  final TextStyle style;
-  const _Word({required this.t, required this.sweep, required this.style});
-
-  List<Widget> _letters(TextStyle s) => [
-        for (var i = 0; i < 'Dimini'.length; i++) _Letter('Dimini'[i], t, i, s),
-      ];
+  final double height;
+  final Color color;
+  const _Mark({required this.t, required this.sweep, required this.height, required this.color});
 
   @override
   Widget build(BuildContext context) {
-    final base = Row(mainAxisSize: MainAxisSize.min, children: _letters(style));
+    final p = ((t - 0.02) / 0.14).clamp(0.0, 1.0);
+    final pop = Curves.easeOutBack.transform(p);
+    final base = Opacity(
+      opacity: p <= 0 ? 0 : Curves.easeOut.transform(p),
+      child: Transform.translate(
+        offset: Offset(0, (1 - pop) * 18),
+        child: Transform.scale(
+          scale: 0.4 + 0.6 * pop,
+          child: DiminiLogo(height: height, color: color),
+        ),
+      ),
+    );
     if (sweep <= 0 || sweep >= 1) return base;
     final pos = -0.6 + 2.2 * Curves.easeInOut.transform(sweep);
     return Stack(
@@ -118,35 +132,9 @@ class _Word extends StatelessWidget {
             stops: [(pos - 0.25).clamp(0.0, 1.0), pos.clamp(0.0, 1.0), (pos + 0.25).clamp(0.0, 1.0)],
             colors: const [Colors.transparent, Colors.white, Colors.transparent],
           ).createShader(rect),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: _letters(style.copyWith(color: Colors.white)),
-          ),
+          child: DiminiLogo(height: height, color: Colors.white),
         ),
       ],
-    );
-  }
-}
-
-class _Letter extends StatelessWidget {
-  final String ch;
-  final double t;
-  final int index;
-  final TextStyle style;
-  const _Letter(this.ch, this.t, this.index, this.style);
-
-  @override
-  Widget build(BuildContext context) {
-    final start = 0.02 + index * 0.035;
-    final p = ((t - start) / 0.14).clamp(0.0, 1.0);
-    if (p <= 0) return Text(ch, style: style.copyWith(color: Colors.transparent));
-    final pop = Curves.easeOutBack.transform(p);
-    return Opacity(
-      opacity: Curves.easeOut.transform(p),
-      child: Transform.translate(
-        offset: Offset(0, (1 - pop) * 18),
-        child: Transform.scale(scale: 0.4 + 0.6 * pop, child: Text(ch, style: style)),
-      ),
     );
   }
 }

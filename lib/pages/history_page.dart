@@ -7,6 +7,7 @@ import '../providers/compress_state.dart';
 import '../widgets/brand_header.dart';
 import '../widgets/date_wheel_sheet.dart';
 import 'file_viewer_page.dart';
+import 'unzip_page.dart';
 
 class HistoryPage extends StatefulWidget {
   const HistoryPage({super.key});
@@ -26,13 +27,23 @@ class _HistoryPageState extends State<HistoryPage> {
   @override
   void initState() {
     super.initState();
-    Future.delayed(const Duration(milliseconds: 900), () {
-      if (mounted) setState(() => _loading = false);
-    });
+    _refresh(showSkeleton: true);
   }
 
-  static const _filters = ['全部', '图片', '视频', '音频', '文档', '转换'];
-  static const _filterTypes = ['', 'image', 'video', 'audio', 'document', 'convert'];
+  /// 重新读一遍 history.json：进入页面和下拉刷新都走这里，保证看到的是最新记录。
+  Future<void> _refresh({bool showSkeleton = false}) async {
+    if (showSkeleton && mounted) setState(() => _loading = true);
+    try {
+      await compressState.reloadHistory();
+    } catch (_) {
+      // 读盘失败也要收掉骨架，否则页面会永远停在加载态、连滑都滑不动
+    }
+    if (!mounted) return;
+    if (_loading) setState(() => _loading = false);
+  }
+
+  static const _filters = ['全部', '图片', '视频', '音频', '文档', '转换', '解压'];
+  static const _filterTypes = ['', 'image', 'video', 'audio', 'document', 'convert', 'unzip'];
 
   /// 搜索只看文件名
   bool _match(CompressRecord r) {
@@ -45,6 +56,8 @@ class _HistoryPageState extends State<HistoryPage> {
     final f = _filterTypes[_filter];
     if (f.isEmpty) return true;
     if (f == 'convert') return r.type == 'convert';
+    // 解压记录只出现在"解压"分类里，别被按扩展名归到文档/图片
+    if (r.type == 'unzip') return f == 'unzip';
     return r.type == f || fileType(r.fileName) == f;
   }
 
@@ -77,19 +90,20 @@ class _HistoryPageState extends State<HistoryPage> {
       if (day != current) {
         current = day;
         widgets.add(Padding(
+          key: ValueKey('day-$day'),
           padding: EdgeInsets.only(top: widgets.isEmpty ? 0 : 14, bottom: 8, left: 2),
           child: Text(_dayLabel(day), style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: Theme.of(context).textTheme.bodyLarge!.color!.withValues(alpha: 0.55))),
         ));
       }
       widgets.add(_RecordTile(
-        key: ValueKey(r.outputPath),
+        key: ValueKey(r.id),
         r: r,
         selecting: _selecting,
-        selected: _selected.contains(r.outputPath),
-        onTap: () => _selecting ? _toggle(r.outputPath) : _openActions(r),
+        selected: _selected.contains(r.id),
+        onTap: () => _selecting ? _toggle(r.id) : _openActions(r),
         onLongPress: () => setState(() {
           _selecting = true;
-          _selected.add(r.outputPath);
+          _selected.add(r.id);
         }),
         onDelete: () async {
           if (await _confirmDelete(1)) await compressState.deleteRecords([r]);
@@ -107,7 +121,7 @@ class _HistoryPageState extends State<HistoryPage> {
         } else {
           _selected
             ..clear()
-            ..addAll(list.map((r) => r.outputPath));
+            ..addAll(list.map((r) => r.id));
         }
       });
 
@@ -145,7 +159,9 @@ class _HistoryPageState extends State<HistoryPage> {
     final ok = await compressState.saveToPhone(list.map((r) => r.outputPath).toList());
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-      content: Text(ok ? '已保存到手机 下载/Dimini 文件夹' : '保存失败，请用“转发”里的保存到文件'),
+      content: Text(ok
+          ? '已保存到手机 下载/Dimini 文件夹'
+          : '保存失败：${compressState.lastSaveError ?? '请检查存储空间后重试'}'),
     ));
   }
 
@@ -183,6 +199,20 @@ class _HistoryPageState extends State<HistoryPage> {
     if (!mounted) return;
     switch (action) {
       case 'open':
+        if (r.type == 'unzip') {
+          // 解压记录存的是解压出来的目录，直接进"已解压"页面浏览/保存
+          if (Directory(r.outputPath).existsSync()) {
+            await Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (_) => ExtractedPage(dir: r.outputPath, title: r.fileName, totalBytes: r.compressedSize),
+              ),
+            );
+          } else if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('解压出来的文件已经被清理了')));
+          }
+          return;
+        }
         if (File(r.outputPath).existsSync()) {
           await Navigator.push(context, MaterialPageRoute(builder: (_) => FileViewerPage(path: r.outputPath)));
         } else if (mounted) {
@@ -202,7 +232,13 @@ class _HistoryPageState extends State<HistoryPage> {
     final fg = Theme.of(context).textTheme.bodyLarge!.color!;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final brand = isDark ? const Color(0xFF4CC38A) : const Color(0xFF067945);
-    return SafeArea(
+    // 选择模式下点系统返回键：先退出选择，而不是直接退回桌面
+    return PopScope(
+      canPop: !_selecting,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _selecting) _exitSelecting();
+      },
+      child: SafeArea(
       bottom: false,
       child: Column(
         children: [
@@ -305,44 +341,24 @@ class _HistoryPageState extends State<HistoryPage> {
             ),
           ),
           Expanded(
-            child: _loading
-                ? const _SkeletonList()
-                : ListenableBuilder(
-                    listenable: compressState,
-                    builder: (_, _) {
-                      final list = _visible();
-                      if (list.isEmpty) {
-                        if (_query.trim().isNotEmpty || _date != null) {
-                          return Center(
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(Icons.search_off, size: 56, color: fg.withValues(alpha: 0.2)),
-                                const SizedBox(height: 10),
-                                Text(
-                                  _query.trim().isNotEmpty ? '没有找到“${_query.trim()}”' : '${_date!.month}月${_date!.day}日没有记录',
-                                  style: TextStyle(fontSize: 14, color: fg.withValues(alpha: 0.5)),
-                                ),
-                                const SizedBox(height: 12),
-                                TextButton(
-                                  onPressed: () => setState(() {
-                                    _query = '';
-                                    _date = null;
-                                  }),
-                                  child: const Text('清除筛选'),
-                                ),
-                              ],
-                            ),
-                          );
-                        }
-                        return _empty(fg);
-                      }
-                      return ListView(
-                        padding: const EdgeInsets.fromLTRB(18, 0, 18, 12),
-                        children: _grouped(list),
-                      );
-                    },
-                  ),
+            child: LayoutBuilder(
+              builder: (context, constraints) => RefreshIndicator(
+                color: brand,
+                onRefresh: _refresh,
+                child: ListenableBuilder(
+                  listenable: compressState,
+                  builder: (_, _) {
+                    final items = _items(constraints.maxHeight, fg);
+                    return ListView.builder(
+                      padding: const EdgeInsets.fromLTRB(18, 0, 18, 12),
+                      physics: const AlwaysScrollableScrollPhysics(),
+                      itemCount: items.length,
+                      itemBuilder: (_, i) => items[i],
+                    );
+                  },
+                ),
+              ),
+            ),
           ),
           if (_selecting)
             Container(
@@ -376,22 +392,59 @@ class _HistoryPageState extends State<HistoryPage> {
             ),
         ],
       ),
+      ),
+    );
+  }
+
+  /// 列表项集合：骨架 / 空态 / 记录都放在同一个可滚动列表里。
+  /// 早期版本用"加载态 ↔ 列表"整体替换，滚动中替换会让 Sliver 子节点在 paint
+  /// 阶段找不到布局位置，抛 `Null check operator used on a null value`
+  /// （childMainAxisPosition），表现为下拉刷新后整页卡死、划不动点不动。
+  List<Widget> _items(double viewportHeight, Color fg) {
+    if (_loading && compressState.records.isEmpty) {
+      return [SizedBox(height: viewportHeight < 400 ? viewportHeight : 400, child: const _SkeletonList())];
+    }
+    final list = _visible();
+    if (list.isEmpty) return [_placeholder(viewportHeight, fg)];
+    return _grouped(list);
+  }
+
+  Widget _placeholder(double height, Color fg) {
+    final filtered = _query.trim().isNotEmpty || _date != null;
+    return SizedBox(
+      height: height > 160 ? height - 60 : height,
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(filtered ? Icons.search_off : Icons.history, size: filtered ? 56 : 64, color: fg.withValues(alpha: 0.2)),
+            const SizedBox(height: 12),
+            Text(
+              filtered
+                  ? (_query.trim().isNotEmpty ? '没有找到“${_query.trim()}”' : '${_date!.month}月${_date!.day}日没有记录')
+                  : '还没有记录，压缩或转换后的文件会出现在这里',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 14, color: fg.withValues(alpha: 0.5)),
+            ),
+            if (filtered) ...[
+              const SizedBox(height: 12),
+              TextButton(
+                onPressed: () => setState(() {
+                  _query = '';
+                  _date = null;
+                }),
+                child: const Text('清除筛选'),
+              ),
+            ],
+          ],
+        ),
+      ),
     );
   }
 
   List<CompressRecord> _selectedRecords() =>
-      compressState.records.where((r) => _selected.contains(r.outputPath)).toList();
+      compressState.records.where((r) => _selected.contains(r.id)).toList();
 
-  Widget _empty(Color fg) => Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.history, size: 64, color: fg.withValues(alpha: 0.2)),
-            const SizedBox(height: 12),
-            Text('还没有记录，压缩或转换后的文件会出现在这里', style: TextStyle(fontSize: 14, color: fg.withValues(alpha: 0.5))),
-          ],
-        ),
-      );
 }
 
 class _RecordTile extends StatelessWidget {
@@ -450,7 +503,9 @@ class _RecordTile extends StatelessWidget {
                 Text(
                     r.type == 'convert'
                         ? '已转换为 ${p.extension(r.fileName).isEmpty ? '新格式' : p.extension(r.fileName)}  ${formatSize(r.compressedSize)}'
-                        : '${formatSize(r.originalSize)} → ${formatSize(r.compressedSize)}  省 $saved%',
+                        : r.type == 'unzip'
+                            ? '已解压  ${formatSize(r.compressedSize)}'
+                            : '${formatSize(r.originalSize)} → ${formatSize(r.compressedSize)}  省 $saved%',
                     style: TextStyle(fontSize: 12, color: fg.withValues(alpha: 0.55))),
               ],
             ),
