@@ -42,8 +42,6 @@ class _HomePageState extends State<HomePage> {
   /// 拖动是否还在进行：定时器靠它兜底，避免 onDragEnd 没收到时页面一直往一个方向滑。
   bool _dragging = false;
 
-  /// 最后一次收到拖动更新的时间：手指停下/抬起 250ms 后自动停掉滚屏。
-  DateTime _lastDragUpdate = DateTime.fromMillisecondsSinceEpoch(0);
 
   @override
   void dispose() {
@@ -55,7 +53,6 @@ class _HomePageState extends State<HomePage> {
 
   void _onDragStart() {
     _dragging = true;
-    _lastDragUpdate = DateTime.now();
   }
 
   /// 拖到屏幕上下边缘时自动滚动页面（手指不动，页面自己走）。
@@ -64,7 +61,6 @@ class _HomePageState extends State<HomePage> {
   /// 换了字体大小之后页面变长，只在最后 180px 才滚动会让人以为"拖不动"。
   void _onDragUpdate(Offset global) {
     _dragPos.value = global;
-    _lastDragUpdate = DateTime.now();
     final h = MediaQuery.of(context).size.height;
     final zone = h * 0.22;
     int dir = 0;
@@ -89,8 +85,7 @@ class _HomePageState extends State<HomePage> {
     _autoScroll ??= Timer.periodic(const Duration(milliseconds: 16), (_) {
       // 拖动已结束（或收不到 onDragEnd 的异常情况）就立刻停，否则页面会被定时器
       // 一直推到一个方向，看起来像"卡住划不动"。
-      final stale = DateTime.now().difference(_lastDragUpdate).inMilliseconds > 250;
-      if (!_dragging || stale || _dragPos.value == null || _autoScrollDir == 0) {
+      if (!_dragging || _dragPos.value == null || _autoScrollDir == 0) {
         _autoScroll?.cancel();
         _autoScroll = null;
         _autoScrollDir = 0;
@@ -102,6 +97,16 @@ class _HomePageState extends State<HomePage> {
           .clamp(pos.minScrollExtent, pos.maxScrollExtent);
       if (next != pos.pixels) _scroll.jumpTo(next);
     });
+  }
+
+  /// 兜底：任何一个指针抬起/取消都立刻停掉自动滚屏。
+  /// 这比只依赖 LongPressDraggable 的 onDragEnd 可靠——手势被系统截走时它可能不回调。
+  void _stopAutoScroll() {
+    _dragging = false;
+    _autoScrollDir = 0;
+    _autoScroll?.cancel();
+    _autoScroll = null;
+    _dragPos.value = null;
   }
 
   void _onDragEnd() {
@@ -124,9 +129,12 @@ class _HomePageState extends State<HomePage> {
         final brand = isDark ? DiminiColors.greenLight : DiminiColors.green;
         final percent = (st.ratio * 100).round();
 
-        return SafeArea(
-          bottom: false,
-          child: Column(
+        return Listener(
+          onPointerUp: (_) => _stopAutoScroll(),
+          onPointerCancel: (_) => _stopAutoScroll(),
+          child: SafeArea(
+            bottom: false,
+            child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Padding(
@@ -139,9 +147,15 @@ class _HomePageState extends State<HomePage> {
                   duration: const Duration(milliseconds: 500),
                   curve: Curves.easeOut,
                   opacity: widget.contentVisible ? 1 : 0,
-                  child: ListView(
+                  // 用 SingleChildScrollView + Column 而不是 ListView：
+                  // ListView 会回收滚出可视区的子项，而"长按拖拽"的源卡片一旦被回收，
+                  // Draggable 就被销毁、拖动立刻中断——表现就是拖动时页面只能滚一小段、
+                  // 回不到顶部（字体越大页面越长越明显）。Column 全部保活，拖动就不会断。
+                  child: SingleChildScrollView(
                     controller: _scroll,
                     padding: const EdgeInsets.fromLTRB(18, 0, 18, 24),
+                    child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       if (st.running)
                         SizedBox(height: 320, child: _ProgressCard(st, brand))
@@ -214,10 +228,12 @@ class _HomePageState extends State<HomePage> {
                         UnzipSection(onPick: _pickArchive, onDropFile: _openUnzip, dragPosition: _dragPos),
                       ],
                     ],
+                    ),
+                    ),
                   ),
                 ),
-              ),
             ],
+            ),
           ),
         );
       },
