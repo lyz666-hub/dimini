@@ -55,10 +55,6 @@ flutter:
     - assets/images/logo_dimini.png
     - assets/fonts/DejaVuSans.ttf
     - assets/fonts/DejaVuSans-Bold.ttf
-  fonts:
-    - family: Xingkai
-      fonts:
-        - asset: assets/fonts/STXingkai.ttf
 
 hooks:
   user_defines:
