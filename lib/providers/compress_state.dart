@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -11,6 +10,7 @@ import 'package:receive_sharing_intent/receive_sharing_intent.dart';
 import 'package:share_plus/share_plus.dart';
 import '../models/compress_record.dart';
 import '../services/compress_service.dart';
+import '../services/history_store.dart';
 import 'settings_state.dart';
 
 class PickedFile {
@@ -25,6 +25,7 @@ class CompressState extends ChangeNotifier {
 
   final List<PickedFile> files = [];
   final List<CompressRecord> records = [];
+  final _history = HistoryStore();
   String outputDir = '';
   double ratio = 0.6;
   String docMode = 'zip';
@@ -51,22 +52,33 @@ class CompressState extends ChangeNotifier {
     final doc = await getApplicationDocumentsDirectory();
     outputDir = p.join(doc.path, 'compressed');
     Directory(outputDir).createSync(recursive: true);
-    final f = File(p.join(doc.path, 'history.json'));
-    if (f.existsSync()) {
-      try {
-        final list = jsonDecode(f.readAsStringSync()) as List;
-        records.addAll(list.map((e) => CompressRecord.fromJson(e)));
-      } catch (_) {}
-    }
+    await _history.init();
+    records.addAll(_history.load());
+    notifyListeners();
+  }
+
+  /// 重新从磁盘读取历史记录（下拉刷新用）。会清空内存列表后重读，避免重复。
+  Future<void> reloadHistory() async {
+    final list = _history.load();
+    records
+      ..clear()
+      ..addAll(list);
     notifyListeners();
   }
 
   Future<void> _save() => saveHistory();
 
   Future<void> saveHistory() async {
-    final doc = await getApplicationDocumentsDirectory();
-    final f = File(p.join(doc.path, 'history.json'));
-    await f.writeAsString(jsonEncode(records.map((e) => e.toJson()).toList()));
+    await _history.init();
+    await _history.save(records);
+  }
+
+  /// 追加一条历史记录（解压等非"压缩"流程也会写历史）。
+  Future<void> addRecord(CompressRecord r) async {
+    records.removeWhere((e) => e.id == r.id);
+    records.insert(0, r);
+    notifyListeners();
+    await saveHistory();
   }
 
   Future<void> pickFiles() async {
@@ -235,33 +247,88 @@ class CompressState extends ChangeNotifier {
     if (xs.isNotEmpty) await SharePlus.instance.share(ShareParams(files: xs));
   }
 
-  Future<bool> saveToPhone(List<String> paths) async {
-    var ok = false;
+  String? lastSaveError;
+
+  /// MediaStore 初始化只需一次，未 await 就调用 saveFile 会抛
+  /// MediaStoreNotInitializedException（这正是"保存失败"的老原因）。
+  static bool _mediaStoreReady = false;
+
+  Future<bool> _ensureMediaStore() async {
+    if (_mediaStoreReady) return true;
     try {
-      MediaStore.ensureInitialized();
+      await MediaStore.ensureInitialized();
       MediaStore.appFolder = 'Dimini';
-      final tmp = await getTemporaryDirectory();
-      for (final src in paths) {
-        if (!File(src).existsSync()) continue;
-        final copy = await File(src).copy(p.join(tmp.path, p.basename(src)));
-        final info = await MediaStore().saveFile(
-          tempFilePath: copy.path,
-          dirType: DirType.download,
-          dirName: DirName.download,
-        );
-        if (info != null) ok = true;
-        if (copy.existsSync()) copy.deleteSync();
-      }
-    } catch (_) {
+      _mediaStoreReady = true;
+      return true;
+    } catch (e) {
+      lastSaveError = '$e';
       return false;
     }
-    return ok;
+  }
+
+  /// 判断某个文件是否真的落到"下载/Dimini"里。
+  ///
+  /// media_store_plus 在部分 ROM / Android 版本上会写入成功但返回 null，
+  /// 只看返回值会误判成"保存失败"，所以这里再做一次落盘校验。
+  bool _existsInDownloads(String name) {
+    for (final base in const [
+      '/storage/emulated/0/Download/Dimini',
+      '/sdcard/Download/Dimini',
+    ]) {
+      if (File('$base/$name').existsSync()) return true;
+    }
+    return false;
+  }
+
+  Future<bool> saveToPhone(List<String> paths) async {
+    var saved = 0;
+    lastSaveError = null;
+    if (!await _ensureMediaStore()) return false;
+    final tmp = await getTemporaryDirectory();
+    for (final src in paths) {
+      final source = File(src);
+      if (!source.existsSync()) {
+        lastSaveError = '源文件不存在';
+        continue;
+      }
+      final name = p.basename(src);
+      try {
+        final copy = await source.copy(p.join(tmp.path, name));
+        SaveInfo? info;
+        try {
+          info = await MediaStore().saveFile(
+            tempFilePath: copy.path,
+            dirType: DirType.download,
+            dirName: DirName.download,
+          );
+        } catch (e) {
+          lastSaveError = '$e';
+        }
+        if (copy.existsSync()) copy.deleteSync();
+        if (info != null || _existsInDownloads(name)) {
+          saved++;
+        } else {
+          lastSaveError ??= '保存未完成';
+        }
+      } catch (e) {
+        lastSaveError = '$e';
+      }
+    }
+    return saved > 0;
   }
 
   Future<void> deleteRecords(List<CompressRecord> list) async {
     for (final r in list) {
+      // 解压记录指向的是一个目录，删记录时连目录一起清掉
+      final dir = Directory(r.outputPath);
       final f = File(r.outputPath);
-      if (f.existsSync()) f.deleteSync();
+      try {
+        if (dir.existsSync()) {
+          dir.deleteSync(recursive: true);
+        } else if (f.existsSync()) {
+          f.deleteSync();
+        }
+      } catch (_) {}
       records.remove(r);
     }
     await _save();

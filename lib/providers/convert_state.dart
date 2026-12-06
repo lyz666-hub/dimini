@@ -36,19 +36,15 @@ class ConvertState extends ChangeNotifier {
         notifyListeners();
       });
       final size = await File(lastOutput).length();
-      compressState.records.insert(
-        0,
-        CompressRecord(
-          fileName: p.basename(lastOutput),
-          type: 'convert',
-          outputPath: lastOutput,
-          originalSize: size,
-          compressedSize: size,
-          ratio: 1,
-          createdAt: DateTime.now(),
-        ),
-      );
-      await compressState.saveHistory();
+      await compressState.addRecord(CompressRecord(
+        fileName: p.basename(lastOutput),
+        type: 'convert',
+        outputPath: lastOutput,
+        originalSize: size,
+        compressedSize: size,
+        ratio: 1,
+        createdAt: DateTime.now(),
+      ));
       return true;
     } catch (e) {
       error = e.toString().replaceFirst('Exception: ', '');
@@ -56,6 +52,13 @@ class ConvertState extends ChangeNotifier {
     } finally {
       running = false;
       notifyListeners();
+    }
+  }
+
+  /// 把原始输入文件交给系统分享面板（旧版 Office 文件请用户去 WPS 里另存为新格式）。
+  Future<void> sharePath(String path) async {
+    if (File(path).existsSync()) {
+      await SharePlus.instance.share(ShareParams(files: [XFile(path)]));
     }
   }
 
